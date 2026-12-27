@@ -22,6 +22,7 @@ button{background:var(--accent);color:var(--on);font-weight:600;cursor:pointer}
 main{flex:1;min-height:0;display:flex;flex-direction:column}
 #screen{background:#000;aspect-ratio:16/9;width:100%;max-height:55dvh;position:relative}
 #screen video,#screen iframe{position:absolute;inset:0;width:100%;height:100%;border:0}
+#live{z-index:2;background:#000}
 [hidden]{display:none!important}
 aside{flex:1;min-height:0;display:flex;flex-direction:column;background:var(--panel)}
 #log{flex:1;overflow-y:auto;padding:12px;overflow-wrap:anywhere}
@@ -41,11 +42,12 @@ dialog h2{font:600 18px "Unbounded",sans-serif;margin-bottom:12px}
 <header>
   <h1>Киновечер</h1>
   <span id="status">Подключаюсь…</span>
-  <form id="load"><input id="link" placeholder="Ссылка на YouTube или .mp4" required><button>Включить</button></form>
+  <form id="load"><input id="link" placeholder="YouTube, Rutube, Vimeo, .mp4, .m3u8" required><button>Включить</button></form>
+  <button id="share" type="button">Показать вкладку</button>
   <label class="file">Фильм с устройства<input id="file" type="file" accept="video/*"></label>
 </header>
 <main>
-  <div id="screen"><div id="ytbox" hidden><div id="yt"></div></div><video id="v" controls playsinline hidden></video></div>
+  <div id="screen"><div id="ytbox" hidden><div id="yt"></div></div><div id="ext" hidden></div><video id="live" autoplay playsinline controls hidden></video><video id="v" controls playsinline hidden></video></div>
   <aside>
     <div id="log" aria-live="polite"></div>
     <form id="chat"><input id="msg" placeholder="Сообщение" maxlength="500" autocomplete="off"><button>Отправить</button></form>
@@ -57,6 +59,8 @@ dialog h2{font:600 18px "Unbounded",sans-serif;margin-bottom:12px}
 </dialog>
 
 <script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js"></script>
+<script src="https://player.vimeo.com/api/player.js"></script>
 <script>
 const $ = id => document.getElementById(id);
 const ROOM = location.hash.slice(1) || 'nasha-komnata';
@@ -96,13 +100,15 @@ async function connect() {
   client = mqtt.connect('wss://broker.emqx.io:8084/mqtt');
   client.on('connect', () => {
     $('status').textContent = 'Онлайн';
-    client.subscribe([topic + 'state', topic + 'chat']);
+    client.subscribe([topic + 'state', topic + 'chat', topic + 'now', topic + 'rtc']);
     send('chat', {sys: name + ' в комнате'});
   });
   client.on('close', () => $('status').textContent = 'Нет связи, переподключаюсь…');
   client.on('message', async (t, payload, packet) => {
     let m;
     try { m = await open_(payload.toString()); } catch { return; }
+    if (t.endsWith('now')) return onNow(m);
+    if (t.endsWith('rtc')) return onRtc(m);
     if (t.endsWith('chat')) return m.sys ? log(m.sys) : log(m.text, m.name);
     if (m.by === ME) return;
     let pos = m.t, playing = m.playing;
@@ -116,14 +122,61 @@ async function connect() {
 
 const youtubeId = u => (u.match(/(?:youtu\.be\/|[?&]v=|\/shorts\/|\/embed\/|\/live\/)([\w-]{11})/) || [])[1];
 
+let ext = null, hls = null;   // плеер Vimeo/Rutube и поток .m3u8
+
+function makeExt(kind, id, start) {
+  const f = document.createElement('iframe');
+  f.allow = 'autoplay; fullscreen; encrypted-media';
+  f.src = kind === 'vimeo' ? 'https://player.vimeo.com/video/' + id : 'https://rutube.ru/play/embed/' + id;
+  $('ext').replaceChildren(f);
+  const a = {t: 0, playing: false, ready: false, target: start};
+  const onReady = () => { a.ready = true; a.set(a.target); hold = Date.now() + 2500; last = null; };
+  if (kind === 'vimeo') {
+    const p = new Vimeo.Player(f);
+    p.on('timeupdate', d => a.t = d.seconds);
+    p.on('seeked', d => a.t = d.seconds);
+    p.on('play', () => a.playing = true);
+    p.on('pause', () => a.playing = false);
+    a.set = x => p.setCurrentTime(x.t).then(() => x.playing ? p.play() : p.pause()).catch(() => {});
+    p.ready().then(onReady);
+  } else {
+    const cmd = (type, data = {}) => f.contentWindow.postMessage(JSON.stringify({type: 'player:' + type, data}), '*');
+    a.set = x => { cmd('setCurrentTime', {time: x.t}); cmd(x.playing ? 'play' : 'pause'); };
+    a.message = e => {
+      if (e.source !== f.contentWindow) return;
+      let m; try { m = JSON.parse(e.data); } catch { return; }
+      if (m.type === 'player:ready') onReady();
+      if (m.type === 'player:currentTime') a.t = Number(m.data.time);
+      if (m.type === 'player:changeState') a.playing = m.data.state === 'playing';
+    };
+  }
+  return a;
+}
+window.addEventListener('message', e => ext?.message?.(e));
+
 function apply(s) {
   state = {...s, at: Date.now()};
+  if (stream || host) return;
   const changed = s.url !== url;
   url = s.url; hold = Date.now() + 1500; last = null;
   const isFile = url.startsWith('file:');
   const id = !isFile && /youtu\.?be/.test(url) && youtubeId(url);
+  const vm = !isFile && url.match(/vimeo\.com\/(?:video\/)?(\d+)/);
+  const rt = !isFile && url.match(/rutube\.ru\/(?:video|play\/embed)\/(\w+)/);
+  const other = vm || rt;
   $('ytbox').hidden = !id;
-  v.hidden = !!id;
+  $('ext').hidden = !other;
+  v.hidden = !!(id || other);
+  if (changed && hls) { hls.destroy(); hls = null; }
+  if (other) {
+    v.pause(); v.removeAttribute('src'); v.load();
+    if (ytReady) yt.stopVideo();
+    if (changed || !ext) ext = makeExt(vm ? 'vimeo' : 'rutube', other[1], s);
+    else if (ext.ready) ext.set(s);
+    else ext.target = s;
+    return;
+  }
+  ext = null; $('ext').replaceChildren();
   if (id) {
     v.pause(); v.removeAttribute('src');
     if (!ytReady) return;   // применим, когда плеер загрузится
@@ -139,11 +192,18 @@ function apply(s) {
       if (changed) log('Выбери свой файл «' + url.slice(5) + '» кнопкой «Фильм с устройства»');
       return;
     }
-    if (changed || !v.src) { v.src = src; v.onloadedmetadata = go; } else go();
+    if (changed || !v.src) {
+      v.onloadedmetadata = go;
+      if (/\.m3u8/i.test(src) && window.Hls && Hls.isSupported()) {
+        hls?.destroy(); hls = new Hls(); hls.loadSource(src); hls.attachMedia(v);
+      } else v.src = src;
+    } else go();
   }
 }
 
 function sample() {
+  if (stream || host) return null;   // идёт трансляция
+  if (ext) return ext.ready ? {t: ext.t, playing: ext.playing} : null;
   if (!$('ytbox').hidden) {
     if (!ytReady || yt.getPlayerState() === 3) return null;
     return {t: yt.getCurrentTime() || 0, playing: yt.getPlayerState() === 1};
@@ -189,6 +249,99 @@ setInterval(() => {
   last = {...s, clock: now};
 }, 500);
 
+// Раз в 4 секунды сверяем минуты: кто убежал вперёд, возвращается к отстающему
+const clock = t => [t / 3600, t / 60 % 60, t % 60].map(n => String(Math.floor(n)).padStart(2, '0')).join(':');
+setInterval(() => {
+  const s = url && client?.connected && sample();
+  if (s) send('now', {by: ME, name, url, ...s});
+}, 4000);
+function onNow(m) {
+  if (m.by === ME || m.url !== url) return;
+  const s = sample();
+  if (!s) return;
+  $('status').textContent = 'Вы ' + clock(s.t) + ', ' + m.name + ' ' + clock(m.t);
+  if (s.playing && m.playing && s.t - m.t > 2 && Date.now() > hold) apply({url, t: m.t, playing: true});
+}
+
+// Трансляция вкладки (WebRTC), о соединении договариваемся через ту же комнату
+let stream = null, host = null;   // мой показ / чей показ я смотрю
+const peers = new Map();
+const signal = (type, to, sdp) => send('rtc', {type, to, sdp, from: ME});
+
+function newPeer(id) {
+  peers.get(id)?.close();
+  const pc = new RTCPeerConnection({iceServers: [{urls: 'stun:stun.l.google.com:19302'}]});
+  peers.set(id, pc);
+  pc.onconnectionstatechange = () => {
+    if (pc.connectionState !== 'failed' || peers.get(id) !== pc) return;
+    log('Не удалось соединиться для трансляции');
+    if (id === host) endView(); else { pc.close(); peers.delete(id); }
+  };
+  return pc;
+}
+async function describe(pc, desc) {
+  await pc.setLocalDescription(desc);
+  await new Promise(done => {
+    if (pc.iceGatheringState === 'complete') return done();
+    pc.onicegatheringstatechange = () => pc.iceGatheringState === 'complete' && done();
+    setTimeout(done, 3000);
+  });
+  return pc.localDescription;
+}
+function pauseAll() {
+  v.pause();
+  if (ytReady) yt.pauseVideo();
+  if (ext) { ext = null; url = ''; $('ext').replaceChildren(); }
+}
+function endView() {
+  peers.get(host)?.close(); peers.delete(host);
+  host = null; last = null; hold = Date.now() + 1500;
+  $('live').srcObject = null; $('live').hidden = true;
+}
+async function onRtc(m) {
+  if (m.from === ME || (m.to && m.to !== ME)) return;
+  if (m.type === 'live' && !stream && !host) {
+    host = m.from; pauseAll(); signal('join', host);
+  } else if (m.type === 'join' && stream) {
+    const pc = newPeer(m.from);
+    stream.getTracks().forEach(t => pc.addTrack(t, stream));
+    signal('offer', m.from, await describe(pc, await pc.createOffer()));
+  } else if (m.type === 'offer' && m.from === host) {
+    const pc = newPeer(host);
+    pc.ontrack = e => {
+      const l = $('live');
+      l.hidden = false;
+      if (l.srcObject !== e.streams[0]) l.srcObject = e.streams[0];
+      l.play().catch(() => log('Нажми ▶ на видео'));
+    };
+    await pc.setRemoteDescription(m.sdp);
+    signal('answer', host, await describe(pc, await pc.createAnswer()));
+  } else if (m.type === 'answer' && stream) {
+    await peers.get(m.from)?.setRemoteDescription(m.sdp);
+  } else if (m.type === 'stop' && m.from === host) endView();
+}
+function stopShare() {
+  if (!stream) return;
+  stream.getTracks().forEach(t => t.stop());
+  stream = null; last = null;
+  peers.forEach(pc => pc.close()); peers.clear();
+  signal('stop');
+  $('share').textContent = 'Показать вкладку';
+}
+$('share').onclick = async () => {
+  if (stream) return stopShare();
+  if (!navigator.mediaDevices?.getDisplayMedia) return log('Этот браузер не умеет показывать экран. Транслируй с компьютера');
+  if (host) return log('Сейчас уже идёт трансляция');
+  try { stream = await navigator.mediaDevices.getDisplayMedia({video: true, audio: true}); }
+  catch { return; }
+  pauseAll();
+  stream.getVideoTracks()[0].onended = stopShare;
+  if (!stream.getAudioTracks().length) log('Звук не передаётся: выбери вкладку и включи «Передавать звук»');
+  $('share').textContent = 'Остановить показ';
+  signal('live');
+};
+setInterval(() => { if (stream && client?.connected) signal('live'); }, 4000);
+
 window.onYouTubeIframeAPIReady = () => {
   yt = new YT.Player('yt', {width:'100%', height:'100%', playerVars:{playsinline:1, rel:0},
     events:{onReady: () => { ytReady = true; if (state && youtubeId(state.url)) { url = ''; apply(state); } }}});
@@ -206,7 +359,7 @@ $('load').onsubmit = e => {
   send('chat', {sys: name + ' включает новое видео'});
   $('link').value = '';
 };
-v.onerror = () => { if (v.getAttribute('src')) log('Это видео не открывается. Подойдут YouTube, .mp4 или .webm'); };
+v.onerror = () => { if (v.getAttribute('src')) log('Это видео не открывается. Подойдут YouTube, Rutube, Vimeo, .mp4, .webm, .m3u8'); };
 
 $('chat').onsubmit = e => {
   e.preventDefault();
