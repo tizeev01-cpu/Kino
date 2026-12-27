@@ -6,8 +6,8 @@
 <title>Киновечер</title>
 <link href="https://fonts.googleapis.com/css2?family=Golos+Text:wght@400;600&family=Unbounded:wght@600&display=swap" rel="stylesheet">
 <style>
-:root{color-scheme:light;--bg:#f3eef8;--panel:#fff;--text:#24163a;--muted:#6d5f82;--accent:#b8326e;--on:#fff}
-@media(prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#170f24;--panel:#241a36;--text:#f1eafa;--muted:#a899c0;--accent:#ff8fb8;--on:#2b0a1a}}
+:root{color-scheme:light;--bg:#f3eef8;--panel:#fff;--text:#24163a;--muted:#6d5f82;--accent:#b8326e;--on:#fff;--l:35%}
+@media(prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#170f24;--panel:#241a36;--text:#f1eafa;--muted:#a899c0;--accent:#ff8fb8;--on:#2b0a1a;--l:72%}}
 *{box-sizing:border-box;margin:0}
 body{font:16px/1.4 "Golos Text",system-ui,sans-serif;background:var(--bg);color:var(--text);height:100dvh;display:flex;flex-direction:column;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}
 header{display:flex;gap:12px;align-items:center;padding:10px 12px;flex-wrap:wrap}
@@ -70,9 +70,27 @@ let name = '', client, key, topic, yt, ytReady = false;
 let state = null, url = '', hold = 0, last = null;
 let local = null;   // выбранный файл: {url, src}
 
+const hues = [335, 200, 130, 40, 270, 15], colors = new Map();
+function color(who) {   // новое имя получает следующий свободный цвет
+  if (!colors.has(who)) colors.set(who, hues[colors.size % hues.length]);
+  return 'hsl(' + colors.get(who) + ' 75% var(--l))';
+}
+let audio;
+function ding() {
+  if (!audio) return;
+  audio.resume();
+  [880, 1320].forEach((freq, i) => {
+    const o = audio.createOscillator(), g = audio.createGain(), t = audio.currentTime + i * 0.12;
+    o.frequency.value = freq;
+    g.gain.setValueAtTime(0.25, t);
+    g.gain.exponentialRampToValueAtTime(0.001, t + 0.25);
+    o.connect(g).connect(audio.destination);
+    o.start(t); o.stop(t + 0.25);
+  });
+}
 function log(text, who) {
   const p = document.createElement('p');
-  if (who) { const b = document.createElement('b'); b.textContent = who + ': '; p.append(b); }
+  if (who) { const b = document.createElement('b'); b.textContent = who + ': '; b.style.color = color(who); p.append(b); }
   else p.className = 'sys';
   p.append(text);
   $('log').append(p);
@@ -109,7 +127,11 @@ async function connect() {
     try { m = await open_(payload.toString()); } catch { return; }
     if (t.endsWith('now')) return onNow(m);
     if (t.endsWith('rtc')) return onRtc(m);
-    if (t.endsWith('chat')) return m.sys ? log(m.sys) : log(m.text, m.name);
+    if (t.endsWith('chat')) {
+      if (m.sys) return log(m.sys);
+      if (m.by !== ME) ding();
+      return log(m.text, m.name);
+    }
     if (m.by === ME) return;
     let pos = m.t, playing = m.playing;
     if (packet.retain && playing) {           // зашли, когда фильм уже идёт
@@ -364,7 +386,7 @@ v.onerror = () => { if (v.getAttribute('src')) log('Это видео не от�
 $('chat').onsubmit = e => {
   e.preventDefault();
   const text = $('msg').value.trim();
-  if (text) send('chat', {name, text});
+  if (text) send('chat', {name, text, by: ME});
   $('msg').value = '';
 };
 
@@ -373,6 +395,7 @@ $('enter').oncancel = e => e.preventDefault();
 $('enter').onclose = () => {
   name = $('name').value.trim() || 'Гость';
   try { localStorage.setItem('name', name); } catch {}
+  audio ||= new AudioContext();   // звук разрешается после нажатия «Войти»
   if (!client) connect();
 };
 $('enter').showModal();
