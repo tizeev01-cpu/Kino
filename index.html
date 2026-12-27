@@ -1,0 +1,229 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Киновечер</title>
+<link href="https://fonts.googleapis.com/css2?family=Golos+Text:wght@400;600&family=Unbounded:wght@600&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light;--bg:#f3eef8;--panel:#fff;--text:#24163a;--muted:#6d5f82;--accent:#b8326e;--on:#fff}
+@media(prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#170f24;--panel:#241a36;--text:#f1eafa;--muted:#a899c0;--accent:#ff8fb8;--on:#2b0a1a}}
+*{box-sizing:border-box;margin:0}
+body{font:16px/1.4 "Golos Text",system-ui,sans-serif;background:var(--bg);color:var(--text);height:100dvh;display:flex;flex-direction:column;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}
+header{display:flex;gap:12px;align-items:center;padding:10px 12px;flex-wrap:wrap}
+h1{font:600 18px "Unbounded",sans-serif}
+#status{color:var(--muted);font-size:13px}
+form{display:flex;gap:8px}
+#load{flex:1;min-width:240px}
+input,button{font:inherit;border:1px solid transparent;border-radius:10px;padding:10px 12px;background:var(--panel);color:var(--text)}
+input{flex:1;min-width:0;border-color:var(--muted)}
+button{background:var(--accent);color:var(--on);font-weight:600;cursor:pointer}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+main{flex:1;min-height:0;display:flex;flex-direction:column}
+#screen{background:#000;aspect-ratio:16/9;width:100%;max-height:55dvh;position:relative}
+#screen video,#screen iframe{position:absolute;inset:0;width:100%;height:100%;border:0}
+[hidden]{display:none!important}
+aside{flex:1;min-height:0;display:flex;flex-direction:column;background:var(--panel)}
+#log{flex:1;overflow-y:auto;padding:12px;overflow-wrap:anywhere}
+#log p{margin-bottom:8px}
+#log b{color:var(--accent)}
+#log .sys{color:var(--muted);font-size:13px}
+#chat{padding:8px}
+@media(min-width:900px){main{flex-direction:row;gap:12px;padding:0 12px 12px}#screen{flex:1;aspect-ratio:auto;max-height:none}aside{flex:0 0 340px}}
+.file{cursor:pointer;border:1px solid var(--accent);border-radius:10px;padding:10px 12px;position:relative}
+.file input{position:absolute;inset:0;width:100%;opacity:0;cursor:pointer}
+.file:focus-within{outline:2px solid var(--accent)}
+dialog{margin:auto;border:0;border-radius:16px;padding:24px;background:var(--panel);color:var(--text);width:min(92vw,360px)}
+dialog h2{font:600 18px "Unbounded",sans-serif;margin-bottom:12px}
+</style>
+</head>
+<body>
+<header>
+  <h1>Киновечер</h1>
+  <span id="status">Подключаюсь…</span>
+  <form id="load"><input id="link" placeholder="Ссылка на YouTube или .mp4" required><button>Включить</button></form>
+  <label class="file">Фильм с устройства<input id="file" type="file" accept="video/*"></label>
+</header>
+<main>
+  <div id="screen"><div id="ytbox" hidden><div id="yt"></div></div><video id="v" controls playsinline hidden></video></div>
+  <aside>
+    <div id="log" aria-live="polite"></div>
+    <form id="chat"><input id="msg" placeholder="Сообщение" maxlength="500" autocomplete="off"><button>Отправить</button></form>
+  </aside>
+</main>
+<dialog id="enter">
+  <h2>Как тебя зовут?</h2>
+  <form method="dialog"><input id="name" maxlength="20" required><button>Войти</button></form>
+</dialog>
+
+<script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const ROOM = location.hash.slice(1) || 'nasha-komnata';
+const ME = Math.random().toString(36).slice(2);
+const v = $('v');
+let name = '', client, key, topic, yt, ytReady = false;
+let state = null, url = '', hold = 0, last = null;
+let local = null;   // выбранный файл: {url, src}
+
+function log(text, who) {
+  const p = document.createElement('p');
+  if (who) { const b = document.createElement('b'); b.textContent = who + ': '; p.append(b); }
+  else p.className = 'sys';
+  p.append(text);
+  $('log').append(p);
+  $('log').scrollTop = $('log').scrollHeight;
+}
+
+// Шифрование: сервер-посредник видит только набор символов
+const hash = async s => new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s)));
+async function seal(obj) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const data = await crypto.subtle.encrypt({name:'AES-GCM', iv}, key, new TextEncoder().encode(JSON.stringify(obj)));
+  return btoa(String.fromCharCode(...iv, ...new Uint8Array(data)));
+}
+async function open_(str) {
+  const b = Uint8Array.from(atob(str), c => c.charCodeAt(0));
+  const data = await crypto.subtle.decrypt({name:'AES-GCM', iv:b.slice(0,12)}, key, b.slice(12));
+  return JSON.parse(new TextDecoder().decode(data));
+}
+const send = async (kind, obj, retain = false) =>
+  client.publish(topic + kind, await seal(obj), {qos:1, retain});
+
+async function connect() {
+  key = await crypto.subtle.importKey('raw', await hash('key:' + ROOM), 'AES-GCM', false, ['encrypt','decrypt']);
+  topic = 'watch2/' + Array.from(await hash('topic:' + ROOM), x => x.toString(16).padStart(2,'0')).join('') + '/';
+  client = mqtt.connect('wss://broker.emqx.io:8084/mqtt');
+  client.on('connect', () => {
+    $('status').textContent = 'Онлайн';
+    client.subscribe([topic + 'state', topic + 'chat']);
+    send('chat', {sys: name + ' в комнате'});
+  });
+  client.on('close', () => $('status').textContent = 'Нет связи, переподключаюсь…');
+  client.on('message', async (t, payload, packet) => {
+    let m;
+    try { m = await open_(payload.toString()); } catch { return; }
+    if (t.endsWith('chat')) return m.sys ? log(m.sys) : log(m.text, m.name);
+    if (m.by === ME) return;
+    let pos = m.t, playing = m.playing;
+    if (packet.retain && playing) {           // зашли, когда фильм уже идёт
+      const gone = (Date.now() - m.at) / 1000;
+      if (gone < 6 * 3600) pos += Math.max(0, gone); else playing = false;
+    }
+    apply({url: m.url, t: pos, playing});
+  });
+}
+
+const youtubeId = u => (u.match(/(?:youtu\.be\/|[?&]v=|\/shorts\/|\/embed\/|\/live\/)([\w-]{11})/) || [])[1];
+
+function apply(s) {
+  state = {...s, at: Date.now()};
+  const changed = s.url !== url;
+  url = s.url; hold = Date.now() + 1500; last = null;
+  const isFile = url.startsWith('file:');
+  const id = !isFile && /youtu\.?be/.test(url) && youtubeId(url);
+  $('ytbox').hidden = !id;
+  v.hidden = !!id;
+  if (id) {
+    v.pause(); v.removeAttribute('src');
+    if (!ytReady) return;   // применим, когда плеер загрузится
+    const fresh = changed || [-1, 5].includes(yt.getPlayerState());
+    if (fresh) yt[s.playing ? 'loadVideoById' : 'cueVideoById']({videoId:id, startSeconds:s.t});
+    else { yt.seekTo(s.t, true); s.playing ? yt.playVideo() : yt.pauseVideo(); }
+  } else {
+    if (ytReady) yt.stopVideo();
+    const go = () => { v.currentTime = s.t; s.playing ? v.play().catch(() => log('Нажми ▶ на видео')) : v.pause(); };
+    const src = isFile ? local?.url === url && local.src : url;
+    if (!src) {                       // у нас этого файла ещё нет
+      v.removeAttribute('src'); v.load();
+      if (changed) log('Выбери свой файл «' + url.slice(5) + '» кнопкой «Фильм с устройства»');
+      return;
+    }
+    if (changed || !v.src) { v.src = src; v.onloadedmetadata = go; } else go();
+  }
+}
+
+function sample() {
+  if (!$('ytbox').hidden) {
+    if (!ytReady || yt.getPlayerState() === 3) return null;
+    return {t: yt.getCurrentTime() || 0, playing: yt.getPlayerState() === 1};
+  }
+  if (!v.src || v.readyState < 1 || v.seeking || (!v.paused && v.readyState < 3)) return null;
+  return {t: v.currentTime, playing: !v.paused && !v.ended};
+}
+const share = (t, playing) => {
+  state = {url, t, playing, at: Date.now()};
+  send('state', {...state, by: ME}, true);
+};
+
+$('file').onchange = e => {
+  const f = e.target.files[0];
+  e.target.value = '';
+  if (!f) return;
+  const src = URL.createObjectURL(f);
+  if (local) URL.revokeObjectURL(local.src);
+  if (url.startsWith('file:') && !v.getAttribute('src')) {
+    // присоединяемся к уже включённому фильму (имя файла может отличаться)
+    local = {url, src};
+    const gone = state.playing ? (Date.now() - state.at) / 1000 : 0;
+    apply({url, t: state.t + gone, playing: state.playing});
+  } else {
+    local = {url: 'file:' + f.name, src};
+    url = '';
+    apply({url: local.url, t: 0, playing: false});
+    share(0, false);
+    send('chat', {sys: name + ' включает фильм «' + f.name + '»'});
+  }
+};
+
+// Следим за паузой и перемоткой и передаём их остальным
+setInterval(() => {
+  const now = Date.now();
+  if (!url || now < hold) return;
+  const s = sample();
+  if (!s) return;
+  if (last) {
+    const expected = last.t + (last.playing ? (now - last.clock) / 1000 : 0);
+    if (s.playing !== last.playing || Math.abs(s.t - expected) > 1.5) share(s.t, s.playing);
+  }
+  last = {...s, clock: now};
+}, 500);
+
+window.onYouTubeIframeAPIReady = () => {
+  yt = new YT.Player('yt', {width:'100%', height:'100%', playerVars:{playsinline:1, rel:0},
+    events:{onReady: () => { ytReady = true; if (state && youtubeId(state.url)) { url = ''; apply(state); } }}});
+};
+const tag = document.createElement('script');
+tag.src = 'https://www.youtube.com/iframe_api';
+document.head.append(tag);
+
+$('load').onsubmit = e => {
+  e.preventDefault();
+  const u = $('link').value.trim();
+  if (!/^https?:\/\//.test(u)) return log('Нужна ссылка, которая начинается с https://');
+  apply({url: u, t: 0, playing: false});
+  share(0, false);
+  send('chat', {sys: name + ' включает новое видео'});
+  $('link').value = '';
+};
+v.onerror = () => { if (v.getAttribute('src')) log('Это видео не открывается. Подойдут YouTube, .mp4 или .webm'); };
+
+$('chat').onsubmit = e => {
+  e.preventDefault();
+  const text = $('msg').value.trim();
+  if (text) send('chat', {name, text});
+  $('msg').value = '';
+};
+
+try { $('name').value = localStorage.getItem('name') || ''; } catch {}
+$('enter').oncancel = e => e.preventDefault();
+$('enter').onclose = () => {
+  name = $('name').value.trim() || 'Гость';
+  try { localStorage.setItem('name', name); } catch {}
+  if (!client) connect();
+};
+$('enter').showModal();
+window.onhashchange = () => location.reload();
+</script>
+</body>
+</html>
